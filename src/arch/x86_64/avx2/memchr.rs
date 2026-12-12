@@ -188,10 +188,12 @@ impl One {
         if len < __m256i::BYTES {
             return if len < __m128i::BYTES {
                 // SAFETY: We require the caller to pass valid start/end
-                // pointers.
-                generic::fwd_byte_by_byte(start, end, |b| {
-                    b == self.sse2.needle1()
-                })
+                // pointers, and `0 < len < 16` here.
+                crate::arch::x86_64::sse2::memchr::find_short(
+                    self.sse2.needle1(),
+                    start,
+                    len,
+                )
             } else {
                 // SAFETY: We require the caller to pass valid start/end
                 // pointers.

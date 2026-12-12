@@ -161,11 +161,11 @@ impl One {
         if start >= end {
             return None;
         }
-        if end.distance(start) < __m128i::BYTES {
-            // SAFETY: We require the caller to pass valid start/end pointers.
-            return generic::fwd_byte_by_byte(start, end, |b| {
-                b == self.0.needle1()
-            });
+        let len = end.distance(start);
+        if len < __m128i::BYTES {
+            // SAFETY: We require the caller to pass valid start/end pointers,
+            // and `0 < len < 16` here.
+            return find_short(self.0.needle1(), start, len);
         }
         // SAFETY: Building a `One` means it's safe to call 'sse2' routines.
         // Also, we've checked that our haystack is big enough to run on the
@@ -998,6 +998,62 @@ impl<'a, 'h> DoubleEndedIterator for ThreeIter<'a, 'h> {
 
 impl<'a, 'h> core::iter::FusedIterator for ThreeIter<'a, 'h> {}
 
+/// Searches a haystack shorter than 16 bytes. With 4 bytes or more, its two
+/// (overlapping) halves are loaded into one vector, so no loop is needed.
+///
+/// # Safety
+///
+/// `start` must be valid for reads of `len` bytes, and `0 < len < 16`.
+#[inline(always)]
+pub(crate) unsafe fn find_short(
+    needle: u8,
+    start: *const u8,
+    len: usize,
+) -> Option<*const u8> {
+    use core::arch::x86_64::{
+        _mm_cmpeq_epi8, _mm_cvtsi32_si128, _mm_loadl_epi64, _mm_movemask_epi8,
+        _mm_set1_epi8, _mm_unpacklo_epi32, _mm_unpacklo_epi64,
+    };
+
+    debug_assert!(0 < len && len < __m128i::BYTES);
+    // Cheap, and common when iterating over a frequent byte.
+    if start.read() == needle {
+        return Some(start);
+    }
+    if len < 4 {
+        return generic::fwd_byte_by_byte(start.add(1), start.add(len), |b| {
+            b == needle
+        });
+    }
+    let vneedle = _mm_set1_epi8(needle as i8);
+    if len < 8 {
+        // Mask bits 0-3 are `start[..4]`, bits 4-7 are `start[len - 4..]`.
+        let lo = _mm_cvtsi32_si128(start.cast::<i32>().read_unaligned());
+        let hi = _mm_cvtsi32_si128(
+            start.add(len - 4).cast::<i32>().read_unaligned(),
+        );
+        let eq = _mm_cmpeq_epi8(_mm_unpacklo_epi32(lo, hi), vneedle);
+        // The vector's upper half is zero, which a NUL needle would match.
+        let mask = _mm_movemask_epi8(eq) as u32 & 0xFF;
+        if mask == 0 {
+            return None;
+        }
+        // A hit in the second load comes first only if the first has none.
+        let i = mask.trailing_zeros() as usize;
+        return Some(start.add(if i < 4 { i } else { i + len - 8 }));
+    }
+    // Same thing with 8 bytes per load.
+    let lo = _mm_loadl_epi64(start.cast());
+    let hi = _mm_loadl_epi64(start.add(len - 8).cast());
+    let eq = _mm_cmpeq_epi8(_mm_unpacklo_epi64(lo, hi), vneedle);
+    let mask = _mm_movemask_epi8(eq) as u32;
+    if mask == 0 {
+        return None;
+    }
+    let i = mask.trailing_zeros() as usize;
+    Some(start.add(if i < 8 { i } else { i + len - 16 }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1011,6 +1067,33 @@ mod tests {
                 Some(One::new(needles[0])?.iter(haystack).collect())
             },
         )
+    }
+
+    // Every length below 16, with the needle at every position. The NUL
+    // needle checks that unused vector lanes never count as a match.
+    #[test]
+    fn forward_one_short_haystack() {
+        for needle in [b'x', b'\x00'] {
+            let finder = match One::new(needle) {
+                None => return,
+                Some(finder) => finder,
+            };
+            for len in 0..16 {
+                let mut haystack = [b'a'; 16];
+                assert_eq!(None, finder.find(&haystack[..len]));
+                for first in 0..len {
+                    haystack[first] = needle;
+                    assert_eq!(Some(first), finder.find(&haystack[..len]));
+                    // A later occurrence must not change the answer.
+                    for second in first + 1..len {
+                        haystack[second] = needle;
+                        assert_eq!(Some(first), finder.find(&haystack[..len]));
+                        haystack[second] = b'a';
+                    }
+                    haystack[first] = b'a';
+                }
+            }
+        }
     }
 
     #[test]
