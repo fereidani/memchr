@@ -242,6 +242,8 @@ impl<V: Vector> Finder<V> {
 
         let mut offsets = eq1.and(eq2).movemask().and(mask);
         while offsets.has_non_zero() {
+            // Candidates are rare. Without this, LLVM spills in the scan loop.
+            cold();
             let offset = offsets.first_offset();
             let cur = cur.add(offset);
             if end.distance(cur) < needle.len() {
@@ -298,6 +300,11 @@ impl<V: Vector> Finder<V> {
         self.min_haystack_len
     }
 }
+
+/// Marks the calling path as unlikely.
+#[cold]
+#[inline]
+fn cold() {}
 
 /// Accepts a chunk-relative offset and returns a haystack relative offset.
 ///
